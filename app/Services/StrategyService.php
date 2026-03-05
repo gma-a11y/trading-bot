@@ -220,4 +220,218 @@ class StrategyService
             'timestamp' => now(),
         ];
     }
+
+    // =========================================================================
+    // NEW: SMC strategy — evaluates the full MarketState from CandleCacheService
+    // =========================================================================
+
+    /**
+     * Evaluate a full MarketState produced by the scanner pipeline.
+     *
+     * Bullish signal conditions (ALL required):
+     *   • BOS up OR CHOCH up
+     *   • liquidity sweep below equal lows
+     *   • volume spike
+     *   • price retesting a bullish orderblock OR bullish FVG
+     *
+     * Bearish signal conditions (ALL required):
+     *   • BOS down OR CHOCH down
+     *   • liquidity sweep above equal highs
+     *   • volume spike
+     *   • price retesting a bearish orderblock OR bearish FVG
+     *
+     * @return array  Zero or more signals ready for saveSignals()
+     */
+    public function evaluateState(string $market, string $interval, array $state): array
+    {
+        $structure   = $state['structure']    ?? null;
+        $liquidity   = $state['liquidity']    ?? null;
+        $volume      = $state['volume']       ?? null;
+        $orderblocks = $state['orderblocks']  ?? null;
+        $fvgs        = $state['fairValueGaps'] ?? null;
+        $candles     = $state['candles']      ?? [];
+
+        if (! $structure || ! $liquidity || ! $volume || ! $orderblocks || ! $fvgs || empty($candles)) {
+            return [];
+        }
+
+        $ctx = compact('market', 'interval');
+        $currentClose = end($candles)['close'];
+
+        $signals = array_merge(
+            $this->checkSmcBullish($ctx, $currentClose, $structure, $liquidity, $volume, $orderblocks, $fvgs),
+            $this->checkSmcBearish($ctx, $currentClose, $structure, $liquidity, $volume, $orderblocks, $fvgs),
+        );
+
+        foreach ($signals as $signal) {
+            Log::info('[SIGNAL] ' . strtoupper($signal['type']) . ' ' . $signal['market'], [
+                'interval' => $signal['interval'],
+                'price'    => $signal['price'],
+                'setup'    => $signal['setup'],
+                'reason'   => $signal['reason'],
+            ]);
+        }
+
+        return $signals;
+    }
+
+    // -------------------------------------------------------------------------
+    // SMC — bullish setup
+    // -------------------------------------------------------------------------
+
+    private function checkSmcBullish(
+        array $ctx,
+        float $price,
+        array $structure,
+        array $liquidity,
+        array $volume,
+        array $orderblocks,
+        array $fvgs,
+    ): array {
+        // 1. BOS up or CHOCH up
+        $bosUp   = isset($structure['bos'])   && $structure['bos']['direction']   === 'up';
+        $chochUp = isset($structure['choch']) && $structure['choch']['direction'] === 'up';
+
+        if (! $bosUp && ! $chochUp) {
+            return [];
+        }
+
+        // 2. Liquidity sweep below equal lows
+        $sweepBelow = ! empty(array_filter($liquidity['sweeps'], fn ($s) => $s['type'] === 'below'));
+
+        if (! $sweepBelow) {
+            return [];
+        }
+
+        // 3. Volume spike
+        if (! $volume['is_spike']) {
+            return [];
+        }
+
+        // 4. Retest of bullish OB or bullish FVG
+        $retest = $this->findBullishRetest($price, $orderblocks['bullish'], $fvgs['bullish']);
+
+        if (! $retest) {
+            return [];
+        }
+
+        $trigger = $bosUp ? 'BOS' : 'CHOCH';
+        $reason  = sprintf(
+            '%s up + liquidity sweep below + volume spike + %s retest @ %.2f–%.2f',
+            $trigger,
+            $retest['zone_type'],
+            $retest['low'],
+            $retest['high'],
+        );
+
+        return [$this->makeSignal(
+            array_merge($ctx, ['market' => $ctx['market'], 'interval' => $ctx['interval']]),
+            'buy',
+            $price,
+            'smc_bullish',
+            $reason,
+        )];
+    }
+
+    // -------------------------------------------------------------------------
+    // SMC — bearish setup
+    // -------------------------------------------------------------------------
+
+    private function checkSmcBearish(
+        array $ctx,
+        float $price,
+        array $structure,
+        array $liquidity,
+        array $volume,
+        array $orderblocks,
+        array $fvgs,
+    ): array {
+        // 1. BOS down or CHOCH down
+        $bosDown   = isset($structure['bos'])   && $structure['bos']['direction']   === 'down';
+        $chochDown = isset($structure['choch']) && $structure['choch']['direction'] === 'down';
+
+        if (! $bosDown && ! $chochDown) {
+            return [];
+        }
+
+        // 2. Liquidity sweep above equal highs
+        $sweepAbove = ! empty(array_filter($liquidity['sweeps'], fn ($s) => $s['type'] === 'above'));
+
+        if (! $sweepAbove) {
+            return [];
+        }
+
+        // 3. Volume spike
+        if (! $volume['is_spike']) {
+            return [];
+        }
+
+        // 4. Retest of bearish OB or bearish FVG
+        $retest = $this->findBearishRetest($price, $orderblocks['bearish'], $fvgs['bearish']);
+
+        if (! $retest) {
+            return [];
+        }
+
+        $trigger = $bosDown ? 'BOS' : 'CHOCH';
+        $reason  = sprintf(
+            '%s down + liquidity sweep above + volume spike + %s retest @ %.2f–%.2f',
+            $trigger,
+            $retest['zone_type'],
+            $retest['low'],
+            $retest['high'],
+        );
+
+        return [$this->makeSignal(
+            array_merge($ctx, ['market' => $ctx['market'], 'interval' => $ctx['interval']]),
+            'sell',
+            $price,
+            'smc_bearish',
+            $reason,
+        )];
+    }
+
+    // -------------------------------------------------------------------------
+    // Retest helpers
+    // -------------------------------------------------------------------------
+
+    /**
+     * Return the first bullish OB or FVG zone that contains the current price.
+     */
+    private function findBullishRetest(float $price, array $bullishObs, array $bullishFvgs): ?array
+    {
+        foreach ($bullishObs as $ob) {
+            if ($price >= $ob['low'] && $price <= $ob['high']) {
+                return array_merge($ob, ['zone_type' => 'OB']);
+            }
+        }
+
+        foreach ($bullishFvgs as $fvg) {
+            if ($price >= $fvg['low'] && $price <= $fvg['high']) {
+                return array_merge($fvg, ['zone_type' => 'FVG']);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Return the first bearish OB or FVG zone that contains the current price.
+     */
+    private function findBearishRetest(float $price, array $bearishObs, array $bearishFvgs): ?array
+    {
+        foreach ($bearishObs as $ob) {
+            if ($price >= $ob['low'] && $price <= $ob['high']) {
+                return array_merge($ob, ['zone_type' => 'OB']);
+            }
+        }
+
+        foreach ($bearishFvgs as $fvg) {
+            if ($price >= $fvg['low'] && $price <= $fvg['high']) {
+                return array_merge($fvg, ['zone_type' => 'FVG']);
+            }
+        }
+
+        return null;
+    }
 }
