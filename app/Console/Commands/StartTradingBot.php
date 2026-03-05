@@ -4,8 +4,8 @@ namespace App\Console\Commands;
 
 use App\Services\BitvavoWebsocketService;
 use App\Services\CandleBuilderService;
-use App\Services\PriceActionService;
-use App\Services\StrategyService;
+use App\Services\CandleCacheService;
+use App\Services\MarketScannerService;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Log;
 
@@ -20,36 +20,36 @@ class StartTradingBot extends Command
     private array $markets = [];
     private CandleBuilderService $candleBuilder;
 
-    public function handle(BitvavoWebsocketService $ws, PriceActionService $priceAction, StrategyService $strategy): int
+    public function handle(BitvavoWebsocketService $ws, CandleCacheService $cache, MarketScannerService $scanner): int
     {
         $this->markets = explode(',', $this->option('markets'));
         $intervals     = explode(',', $this->option('intervals'));
         $primaryInterval = $intervals[0];
 
+        // Seed in-memory cache from DB before the WebSocket starts
+        $cache->warmUp($this->markets, $intervals);
+
         $this->candleBuilder = new CandleBuilderService($intervals);
-        $this->candleBuilder->onCandleClosed(function (array $candle) use ($priceAction, $strategy) {
+        $this->candleBuilder->onCandleClosed(function (array $candle) use ($cache, $scanner) {
+            $market   = $candle['market'];
+            $interval = $candle['interval'];
+
             $this->info(sprintf(
                 '[CANDLE CLOSED] %s %s O:%.2f H:%.2f L:%.2f C:%.2f V:%.4f',
-                $candle['market'], $candle['interval'],
+                $market, $interval,
                 $candle['open'], $candle['high'], $candle['low'], $candle['close'], $candle['volume']
             ));
 
-            $analysis = $priceAction->analyze($candle['market'], $candle['interval']);
-            if (! $analysis) {
-                return;
-            }
+            $cache->addCandle($market, $interval, $candle);
 
-            $this->logAnalysis($analysis);
-
-            $signals = $strategy->evaluate($analysis);
-            $saved   = $strategy->saveSignals($signals);
+            $signals = $scanner->scan($market, $interval);
 
             foreach ($signals as $signal) {
                 $this->logSignal($signal);
             }
 
-            if ($saved > 0) {
-                $this->line("  <fg=white;bg=blue> {$saved} signal(s) saved to DB </>");
+            if (count($signals) > 0) {
+                $this->line('  <fg=white;bg=blue> ' . count($signals) . ' signal(s) saved to DB </>');
             }
         });
 
